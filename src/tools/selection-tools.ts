@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as vscode from 'vscode';
 import { z } from 'zod';
 import { ensureDocumentOpen } from '../utils/document-helpers';
+import { editRefusal, errorResult, saveDocument } from '../utils/edit-helpers';
 import { uriToDisplayPath } from '../utils/uri-helpers';
 
 export function registerSelectionTools(server: McpServer): void {
@@ -44,7 +45,13 @@ export function registerSelectionTools(server: McpServer): void {
         return { content: [{ type: 'text' as const, text: 'No active editor.' }], isError: true };
       }
 
-      await editor.edit(editBuilder => {
+      if (selectionIndex !== -1 && !editor.selections[selectionIndex]) {
+        return errorResult(`There is no selection ${selectionIndex} (there are ${editor.selections.length}).`);
+      }
+      const refused = await editRefusal(editor.document);
+      if (refused) return errorResult(refused);
+
+      const applied = await editor.edit(editBuilder => {
         if (selectionIndex === -1) {
           for (const sel of editor.selections) {
             editBuilder.replace(sel, text);
@@ -55,7 +62,9 @@ export function registerSelectionTools(server: McpServer): void {
         }
       });
 
-      await editor.document.save();
+      if (!applied) return errorResult('Failed to apply edit. Nothing was changed.');
+      const problem = await saveDocument(editor.document);
+      if (problem) return errorResult(problem);
 
       return {
         content: [{ type: 'text' as const, text: JSON.stringify({

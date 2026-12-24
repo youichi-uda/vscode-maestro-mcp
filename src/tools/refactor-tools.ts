@@ -1,12 +1,14 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as vscode from 'vscode';
 import { z } from 'zod';
+import { applyAndSave, errorResult } from '../utils/edit-helpers';
+import { mayMatch, replaceText, searchRegex } from '../utils/text';
 import { resolveFileUri, uriToDisplayPath } from '../utils/uri-helpers';
 
 export function registerRefactorTools(server: McpServer): void {
   server.tool(
     'apply_workspace_edit',
-    'Apply text edits across multiple files at once. Each entry specifies a file and a list of edits (range + newText).',
+    'Apply text edits across multiple files at once and save those files. Each entry specifies a file and a list of edits (range + newText).',
     {
       edits: z.array(z.object({
         uri: z.string().describe('File path or URI'),
@@ -35,17 +37,8 @@ export function registerRefactorTools(server: McpServer): void {
         filesSummary.push(`${uriToDisplayPath(fileUri)}: ${fileEdit.changes.length} edits`);
       }
 
-      const success = await vscode.workspace.applyEdit(wsEdit);
-
-      if (!success) {
-        return {
-          content: [{ type: 'text' as const, text: 'Failed to apply workspace edit.' }],
-          isError: true,
-        };
-      }
-
-      // Save all modified files
-      await vscode.workspace.saveAll(false);
+      const problem = await applyAndSave(wsEdit);
+      if (problem) return errorResult(problem);
 
       return {
         content: [{ type: 'text' as const, text: JSON.stringify({
@@ -72,20 +65,21 @@ export function registerRefactorTools(server: McpServer): void {
     async ({ search, replace, isRegex, caseSensitive, include, exclude, maxFiles, dryRun }) => {
       const pattern = include ?? '**/*';
       const excludePattern = exclude ?? '**/node_modules/**';
-      const files = await vscode.workspace.findFiles(pattern, excludePattern, maxFiles * 2);
+      const files = await vscode.workspace.findFiles(pattern, excludePattern);
 
-      const regex = isRegex
-        ? new RegExp(search, caseSensitive ? 'g' : 'gi')
-        : new RegExp(escapeRegex(search), caseSensitive ? 'g' : 'gi');
+      const regex = searchRegex(search, isRegex, caseSensitive);
 
       const results: Array<{ file: string; matches: number; replacements: Array<{ line: number; before: string; after: string }> }> = [];
       const wsEdit = new vscode.WorkspaceEdit();
       let totalMatches = 0;
       let fileCount = 0;
+      let limitReached = false;
 
       for (const fileUri of files) {
-        if (fileCount >= maxFiles) break;
         try {
+          // Opening a file in VS Code is slow; most have no match.
+          const opened = vscode.workspace.textDocuments.some(d => d.uri.toString() === fileUri.toString());
+          if (!opened && !mayMatch(await vscode.workspace.fs.readFile(fileUri), regex)) continue;
           const doc = await vscode.workspace.openTextDocument(fileUri);
           const fileReplacements: Array<{ line: number; before: string; after: string }> = [];
 
@@ -95,8 +89,12 @@ export function registerRefactorTools(server: McpServer): void {
             regex.lastIndex = 0;
 
             if (regex.test(lineText)) {
+              if (fileCount >= maxFiles) {
+                limitReached = true;
+                break;
+              }
               regex.lastIndex = 0;
-              const newText = lineText.replace(regex, replace);
+              const newText = replaceText(lineText, regex, replace, isRegex);
               fileReplacements.push({
                 line: i,
                 before: lineText.trim(),
@@ -118,16 +116,15 @@ export function registerRefactorTools(server: McpServer): void {
             totalMatches += fileReplacements.length;
             fileCount++;
           }
+          if (limitReached) break;
         } catch {
           // Skip binary or unreadable files
         }
       }
 
       if (!dryRun && totalMatches > 0) {
-        const success = await vscode.workspace.applyEdit(wsEdit);
-        if (success) {
-          await vscode.workspace.saveAll(false);
-        }
+        const problem = await applyAndSave(wsEdit);
+        if (problem) return errorResult(problem);
       }
 
       return {
@@ -135,13 +132,10 @@ export function registerRefactorTools(server: McpServer): void {
           dryRun,
           totalMatches,
           filesAffected: results.length,
+          ...(limitReached && { limitReached: `More files match. Only the first ${maxFiles} are listed${dryRun ? '' : ' and changed'}; raise maxFiles for the rest.` }),
           results,
         }, null, 2) }],
       };
     },
   );
-}
-
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

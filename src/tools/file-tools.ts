@@ -1,7 +1,11 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as vscode from 'vscode';
 import { z } from 'zod';
+import { errorResult, unsavedChanges } from '../utils/edit-helpers';
+import { searchRegex } from '../utils/text';
 import { resolveFileUri, uriToDisplayPath } from '../utils/uri-helpers';
+
+const SEARCH_FILE_LIMIT = 500;
 
 export function registerFileTools(server: McpServer): void {
   server.tool(
@@ -89,11 +93,11 @@ export function registerFileTools(server: McpServer): void {
       // Use workspace.findFiles + read to search
       const pattern = include ?? '**/*';
       const excludePattern = exclude ?? '**/node_modules/**';
-      const files = await vscode.workspace.findFiles(pattern, excludePattern, 500);
+      const files = await vscode.workspace.findFiles(pattern, excludePattern, SEARCH_FILE_LIMIT + 1);
+      const tooManyFiles = files.length > SEARCH_FILE_LIMIT;
+      if (tooManyFiles) files.length = SEARCH_FILE_LIMIT;
 
-      const regex = isRegex
-        ? new RegExp(query, caseSensitive ? 'g' : 'gi')
-        : new RegExp(escapeRegex(query), caseSensitive ? 'g' : 'gi');
+      const regex = searchRegex(query, isRegex, caseSensitive);
 
       for (const fileUri of files) {
         if (count >= maxResults) break;
@@ -124,9 +128,11 @@ export function registerFileTools(server: McpServer): void {
         }
       }
 
-      return {
-        content: [{ type: 'text' as const, text: JSON.stringify(results, null, 2) }],
-      };
+      const content = [{ type: 'text' as const, text: JSON.stringify(results, null, 2) }];
+      if (tooManyFiles && count < maxResults) {
+        content.push({ type: 'text' as const, text: `Only the first ${SEARCH_FILE_LIMIT} files were searched. Narrow "include" to search the others.` });
+      }
+      return { content };
     },
   );
 
@@ -194,6 +200,9 @@ export function registerFileTools(server: McpServer): void {
         }
       }
 
+      const unsaved = unsavedChanges(fileUri);
+      if (unsaved) return errorResult(unsaved);
+
       const encoded = Buffer.from(fileContent, 'utf-8');
       await vscode.workspace.fs.writeFile(fileUri, encoded);
 
@@ -218,6 +227,9 @@ export function registerFileTools(server: McpServer): void {
       const sourceUri = resolveFileUri(source);
       const targetUri = resolveFileUri(target);
 
+      const unsaved = unsavedChanges(targetUri);
+      if (unsaved) return errorResult(unsaved);
+
       await vscode.workspace.fs.copy(sourceUri, targetUri, { overwrite });
 
       return {
@@ -240,6 +252,9 @@ export function registerFileTools(server: McpServer): void {
     async ({ source, target, overwrite }) => {
       const sourceUri = resolveFileUri(source);
       const targetUri = resolveFileUri(target);
+
+      const unsaved = unsavedChanges(targetUri);
+      if (unsaved) return errorResult(unsaved);
 
       // Use WorkspaceEdit for move to trigger language server refactoring
       const edit = new vscode.WorkspaceEdit();
@@ -280,8 +295,4 @@ export function registerFileTools(server: McpServer): void {
       };
     },
   );
-}
-
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }

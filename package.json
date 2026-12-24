@@ -2,7 +2,7 @@
   "name": "vscode-maestro-mcp",
   "displayName": "VSCode Maestro MCP",
   "description": "The most comprehensive MCP server for VS Code — 100+ tools across 25 categories, from file ops to LSP providers. Free core + premium features.",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "publisher": "abyo-software",
   "repository": {
     "type": "git",
@@ -84,7 +84,8 @@
     "compile": "node esbuild.mjs",
     "package": "node esbuild.mjs --production",
     "watch": "node esbuild.mjs --watch",
-    "lint": "eslint src --ext ts"
+    "lint": "eslint src --ext ts",
+    "test": "esbuild test/text.test.ts --bundle --platform=node --log-level=warning --outfile=out/test/text.test.js && node --test out/test/text.test.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.25.1",

@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import * as vscode from 'vscode';
 import { z } from 'zod';
 import { ensureDocumentOpen } from '../utils/document-helpers';
+import { applyAndSave, errorResult } from '../utils/edit-helpers';
 import { uriToDisplayPath } from '../utils/uri-helpers';
 
 export function registerEditTools(server: McpServer): void {
@@ -45,17 +46,10 @@ export function registerEditTools(server: McpServer): void {
 
       const edit = new vscode.WorkspaceEdit();
       edit.replace(doc.uri, range, newContent);
-      const success = await vscode.workspace.applyEdit(edit);
-
-      if (!success) {
-        return {
-          content: [{ type: 'text' as const, text: 'Failed to apply edit.' }],
-          isError: true,
-        };
-      }
+      const problem = await applyAndSave(edit);
+      if (problem) return errorResult(problem);
 
       const updatedDoc = await ensureDocumentOpen(uri);
-      await updatedDoc.save();
 
       return {
         content: [{ type: 'text' as const, text: JSON.stringify({
@@ -95,16 +89,10 @@ export function registerEditTools(server: McpServer): void {
         edit.insert(doc.uri, pos, newContent + '\n');
       }
 
-      const success = await vscode.workspace.applyEdit(edit);
-      if (!success) {
-        return {
-          content: [{ type: 'text' as const, text: 'Failed to insert text.' }],
-          isError: true,
-        };
-      }
+      const problem = await applyAndSave(edit);
+      if (problem) return errorResult(problem);
 
       const updatedDoc = await ensureDocumentOpen(uri);
-      await updatedDoc.save();
 
       return {
         content: [{ type: 'text' as const, text: JSON.stringify({
