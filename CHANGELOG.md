@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.2 (Unreleased)
+## 1.0.2 (2026-12-25)
 
 ### Fixed
 - `find_and_replace` said it was done but did not save the changed files. It now saves them, and reports an error if it cannot
