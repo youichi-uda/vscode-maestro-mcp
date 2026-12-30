@@ -1,7 +1,10 @@
 import express from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
+import { randomUUID, webcrypto } from 'crypto';
 import { log, logError } from './utils/logger';
+import { isLocalHost, refusal, serverUrl, type Refusal } from './utils/access';
 import { ToolRegistry } from './tool-registry';
 
 // Free-tier tool modules
@@ -35,30 +38,68 @@ import { registerDocumentTools } from './tools/document-tools';
 
 import type http from 'http';
 
+// The SDK expects it. Older versions of VS Code run extensions without it.
+(globalThis as { crypto?: unknown }).crypto ??= webcrypto;
+
+function rpcError(res: express.Response, status: number, code: number, message: string): void {
+  res.status(status).json({ jsonrpc: '2.0', error: { code, message }, id: null });
+}
+
+interface Session {
+  server: McpServer;
+  transport: StreamableHTTPServerTransport;
+  /** Requests that are being answered, an open event stream included. */
+  open: number;
+  lastUsed: number;
+}
+
+/** Clients often go away without a word. Above this number the one that was quiet longest is closed. */
+const MAX_SESSIONS = 50;
+
 export class MCPServer {
   private app: express.Application;
   private httpServer: http.Server | null = null;
-  private mcpServer: McpServer;
-  private transports = new Map<string, StreamableHTTPServerTransport>();
+  private sessions = new Map<string, Session>();
 
   constructor(
     private port: number,
     private host: string,
+    private getKey: () => string | undefined,
+    private onRefused: (why: Refusal) => void = () => {},
   ) {
     this.app = express();
+    this.app.disable('x-powered-by');
+    this.app.set('query parser', false);
+    // Before anything of the request is read
+    this.app.use((req, res, next) => {
+      const why = refusal(req, this.actualPort(), this.getKey());
+      if (!why) return next();
+      log(`[MCPServer] Refused a request (${why.reason})`);
+      res.setHeader('Connection', 'close');
+      rpcError(res, why.status, -32001, why.message);
+      this.onRefused(why);
+    });
     this.app.use(express.json());
-
-    this.mcpServer = new McpServer(
-      { name: 'vscode-maestro-mcp', version: '0.2.0' },
-      { capabilities: { logging: {}, tools: { listChanged: true } } },
-    );
-
-    this.setupTools();
     this.setupRoutes();
   }
 
-  private setupTools(): void {
-    const registry = new ToolRegistry(this.mcpServer);
+  private actualPort(): number {
+    const address = this.httpServer?.address();
+    return address && typeof address === 'object' ? address.port : this.port;
+  }
+
+  /** Every connection has a server of its own, so that an answer can only go to who asked. */
+  private createMcpServer(): McpServer {
+    const mcpServer = new McpServer(
+      { name: 'vscode-maestro-mcp', version: '0.2.0' },
+      { capabilities: { logging: {}, tools: { listChanged: true } } },
+    );
+    this.setupTools(mcpServer);
+    return mcpServer;
+  }
+
+  private setupTools(mcpServer: McpServer): void {
+    const registry = new ToolRegistry(mcpServer);
 
     // ── Always-on: category management ──
     registry.registerMetaTool();
@@ -255,88 +296,93 @@ export class MCPServer {
   private setupRoutes(): void {
     // POST /mcp — client-to-server messages
     this.app.post('/mcp', async (req, res) => {
-      const sessionId = req.headers['mcp-session-id'] as string | undefined;
-      let transport: StreamableHTTPServerTransport;
-
-      if (sessionId && this.transports.has(sessionId)) {
-        transport = this.transports.get(sessionId)!;
-      } else if (!sessionId) {
-        // New session — create transport with session ID generator
-        transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => `session-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-          onsessioninitialized: (id) => {
-            this.transports.set(id, transport);
-            log(`[MCPServer] Session created: ${id}`);
-          },
-        });
-        transport.onclose = () => {
-          const id = [...this.transports.entries()].find(([, t]) => t === transport)?.[0];
-          if (id) {
-            this.transports.delete(id);
-            log(`[MCPServer] Session closed: ${id}`);
-          }
-        };
-        await this.mcpServer.connect(transport);
-      } else {
-        res.status(400).json({ jsonrpc: '2.0', error: { code: -32000, message: 'Invalid session' }, id: null });
-        return;
+      const sessionId = req.headers['mcp-session-id'];
+      if (sessionId !== undefined) return this.answer(req, res);
+      if (!isInitializeRequest(req.body)) {
+        return rpcError(res, 400, -32000, 'No session. Send an initialize request first');
+      }
+      if (!(await this.makeRoom())) {
+        return rpcError(res, 503, -32000, 'Too many connections');
       }
 
-      try {
-        await transport.handleRequest(req, res, req.body);
-      } catch (error) {
-        logError('Error handling POST /mcp', error);
-        if (!res.headersSent) {
-          res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null });
+      const server = this.createMcpServer();
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: () => randomUUID(),
+        onsessioninitialized: (id) => {
+          const session: Session = { server, transport, open: 0, lastUsed: Date.now() };
+          this.sessions.set(id, session);
+          this.track(session, res);
+          log(`[MCPServer] Session created (${this.sessions.size} open)`);
+        },
+      });
+      transport.onclose = () => {
+        if (transport.sessionId && this.sessions.delete(transport.sessionId)) {
+          log(`[MCPServer] Session closed (${this.sessions.size} open)`);
         }
-      }
+      };
+      await this.handle(transport, req, res, () => server.connect(transport));
     });
 
-    // GET /mcp — SSE stream for server-to-client notifications
-    this.app.get('/mcp', async (req, res) => {
-      const sessionId = req.headers['mcp-session-id'] as string | undefined;
-      if (sessionId && this.transports.has(sessionId)) {
-        const transport = this.transports.get(sessionId)!;
-        try {
-          await transport.handleRequest(req, res);
-        } catch (error) {
-          logError('Error handling GET /mcp (SSE)', error);
-          if (!res.headersSent) {
-            res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null });
-          }
-        }
-      } else {
-        res.status(400).json({ jsonrpc: '2.0', error: { code: -32000, message: 'No valid session' }, id: null });
-      }
-    });
+    // GET /mcp — SSE stream for server-to-client notifications; DELETE /mcp — close session
+    this.app.get('/mcp', (req, res) => this.answer(req, res));
+    this.app.delete('/mcp', (req, res) => this.answer(req, res));
 
-    // DELETE /mcp — close session
-    this.app.delete('/mcp', async (req, res) => {
-      const sessionId = req.headers['mcp-session-id'] as string | undefined;
-      if (sessionId && this.transports.has(sessionId)) {
-        const transport = this.transports.get(sessionId)!;
-        try {
-          await transport.handleRequest(req, res);
-        } catch { /* ignore */ }
-        this.transports.delete(sessionId);
-        log(`[MCPServer] Session deleted: ${sessionId}`);
-      } else {
-        res.status(400).json({ jsonrpc: '2.0', error: { code: -32000, message: 'No valid session' }, id: null });
-      }
-    });
-
-    this.app.options('/mcp', (_req, res) => {
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, Mcp-Session-Id');
-      res.status(204).end();
+    // A body that cannot be read, and anything else that goes wrong before a session answers
+    this.app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (res.headersSent) return next(err);
+      logError('Bad request', err);
+      rpcError(res, err?.status ?? 500, -32700, err?.status === 413 ? 'Request too large' : 'Bad request');
     });
   }
 
+  private async answer(req: express.Request, res: express.Response): Promise<void> {
+    const session = this.sessions.get(String(req.headers['mcp-session-id']));
+    // 404 tells the client to start a new session
+    if (!session) return rpcError(res, 404, -32001, 'Session not found');
+    this.track(session, res);
+    await this.handle(session.transport, req, res);
+  }
+
+  private async handle(
+    transport: StreamableHTTPServerTransport,
+    req: express.Request,
+    res: express.Response,
+    before?: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await before?.();
+      await transport.handleRequest(req, res, req.body);
+    } catch (error) {
+      logError(`Error handling ${req.method} /mcp`, error);
+      if (!res.headersSent) rpcError(res, 500, -32603, 'Internal server error');
+    }
+  }
+
+  private track(session: Session, res: express.Response): void {
+    session.open++;
+    session.lastUsed = Date.now();
+    res.once('close', () => {
+      session.open--;
+      session.lastUsed = Date.now();
+    });
+  }
+
+  private async makeRoom(): Promise<boolean> {
+    if (this.sessions.size < MAX_SESSIONS) return true;
+    const idle = [...this.sessions.entries()].filter(([, s]) => s.open === 0).sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
+    if (!idle) return false;
+    this.sessions.delete(idle[0]);
+    await idle[1].server.close().catch(() => { /* ignore */ });
+    return true;
+  }
+
   async start(): Promise<void> {
+    if (!isLocalHost(this.host)) {
+      throw new Error(`maestroMcp.host must be 127.0.0.1, localhost or ::1, not "${this.host}"`);
+    }
     return new Promise((resolve, reject) => {
       this.httpServer = this.app.listen(this.port, this.host, () => {
-        log(`MCP server started on http://${this.host}:${this.port}/mcp (session mode)`);
+        log(`MCP server started on ${serverUrl(this.host, this.actualPort())} (session mode)`);
         resolve();
       });
       this.httpServer.on('error', (err) => {
@@ -347,11 +393,10 @@ export class MCPServer {
   }
 
   async stop(): Promise<void> {
-    for (const [id, transport] of this.transports) {
-      try { await transport.close(); } catch { /* ignore */ }
-      this.transports.delete(id);
+    for (const [id, session] of [...this.sessions]) {
+      this.sessions.delete(id);
+      try { await session.server.close(); } catch { /* ignore */ }
     }
-    try { await this.mcpServer.close(); } catch { /* ignore */ }
 
     return new Promise((resolve) => {
       if (this.httpServer) {
@@ -359,6 +404,7 @@ export class MCPServer {
           log('MCP server stopped');
           resolve();
         });
+        this.httpServer.closeAllConnections?.();
       } else {
         resolve();
       }
